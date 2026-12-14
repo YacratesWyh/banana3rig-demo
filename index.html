@@ -212,7 +212,7 @@ function stopCapture(message='') {
   session = null;
   active?.stream?.getTracks().forEach(track=>track.stop());
   camera.srcObject = null;
-  active?.model?.close();
+  active?.worker?.terminate();
   $('capture').innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-video"><path d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5"></path><rect x="2" y="6" width="14" height="12" rx="2"></rect></svg> 开启面捕';
   $('capture').classList.remove('active');
   $('status').textContent = message;
@@ -233,19 +233,74 @@ function facePose(result) {
   ];
   target.forEach((value,i)=>{
     const goal = points ? Math.max(-1,Math.min(1,value||0)) : 0;
-    tracked[i] += (goal-tracked[i])*(i===4 ? .85 : .42);
+    session.target[i] = goal;
   });
-  $('status').textContent = points ? '跟踪中' : '等待人脸';
+  const status = points ? '跟踪中' : '等待人脸';
+  if ($('status').textContent!==status) $('status').textContent = status;
 }
 function endCapture(message) {
   stopCapture(message);
   selectMode(0);
 }
+async function trackingWorker() {
+  try {
+    const base = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.22-rc.20250304';
+    const vision = await import(base+'/vision_bundle.mjs');
+    const files = await vision.FilesetResolver.forVisionTasks(base+'/wasm');
+    const model = await vision.FaceLandmarker.createFromOptions(files,{
+      baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task'},
+      runningMode:'VIDEO',outputFaceBlendshapes:true,numFaces:1
+    });
+    self.onmessage = ({data})=>{
+      try {
+        const result = model.detectForVideo(data.frame,data.time);
+        const points = result.faceLandmarks[0];
+        const eyes = points ? {33:points[33],263:points[263]} : null;
+        self.postMessage({faceLandmarks:[eyes],faceBlendshapes:result.faceBlendshapes});
+      } finally {
+        data.frame.close();
+      }
+    };
+    self.postMessage({ready:true});
+  } catch(error) {
+    console.error(error);
+    self.postMessage({failed:true});
+  }
+}
+function startTracking(active) {
+  const blob = new Blob(['('+trackingWorker.toString()+')()'],{type:'text/javascript'});
+  const url = URL.createObjectURL(blob);
+  const worker = active.worker = new Worker(url);
+  URL.revokeObjectURL(url);
+  const fail = ()=>{if(session===active) endCapture('识别中断，请重试')};
+  worker.onerror = fail;
+  worker.onmessage = ({data})=>{
+    if(session!==active) return;
+    if(data.failed) return fail();
+    if(!data.ready) facePose(data);
+    active.available = true;
+  };
+  function submit() {
+    if(session!==active) return;
+    if(active.available && camera.readyState>=2 && active.time!==camera.currentTime) {
+      active.available = false;
+      active.time = camera.currentTime;
+      const time = performance.now();
+      createImageBitmap(camera).then(frame=>{
+        if(session!==active) return frame.close();
+        worker.postMessage({frame,time},[frame]);
+      }).catch(fail);
+    }
+    if(camera.requestVideoFrameCallback) camera.requestVideoFrameCallback(submit);
+    else requestAnimationFrame(submit);
+  }
+  submit();
+}
 $('capture').onclick = async()=>{
   if(session) return endCapture();
   selectMode(3);
   tracked.fill(0);
-  const active = {};
+  const active = {target:tracked.slice()};
   session = active;
   $('capture').innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-video-off"><path d="M10.66 6H14a2 2 0 0 1 2 2v2.5l5.248-3.062A.5.5 0 0 1 22 7.87v8.196"></path><path d="M16 16a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h2"></path><path d="m2 2 20 20"></path></svg> 关闭面捕';
   $('capture').classList.add('active');
@@ -261,16 +316,7 @@ $('capture').onclick = async()=>{
     await camera.play();
     if(session!==active) return;
     $('status').textContent = '加载面捕模型…';
-    const base = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.22-rc.20250304';
-    const vision = await import(base+'/vision_bundle.mjs');
-    const files = await vision.FilesetResolver.forVisionTasks(base+'/wasm');
-    if(session!==active) return;
-    const model = await vision.FaceLandmarker.createFromOptions(files,{
-      baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task'},
-      runningMode:'VIDEO',outputFaceBlendshapes:true,numFaces:1
-    });
-    if(session!==active) return model.close();
-    active.model = model;
+    startTracking(active);
   } catch(error) {
     if(session===active) endCapture(active.stream ? '模型加载失败，请重试' :
       error.name==='NotAllowedError' ? '请允许摄像头权限' : '摄像头不可用');
@@ -375,7 +421,9 @@ function render(values) {
         return;
       }
     }
-    if([1,17,19].includes(i)) {
+    if(mode===3) {
+      ctx.drawImage(image,left,top);
+    } else if([1,17,19].includes(i)) {
       const amount = i===19 ? 24*upper : 19*lower;
       bend(part,true,x=>amount*Math.min(1,Math.max(0,(x+left-1130)/540))**2);
     } else if([0,2,3,15,20].includes(i)) {
@@ -388,13 +436,12 @@ function render(values) {
 let previous = performance.now();
 let lastState = '';
 function tick(now) {
-  if(session?.model && camera.readyState>=2 && session.time!==camera.currentTime) {
-    session.time = camera.currentTime;
-    try {
-      facePose(session.model.detectForVideo(camera,now));
-    } catch {
-      endCapture('识别中断，请重试');
-    }
+  if(session) {
+    session.target.forEach((goal,i)=>{
+      const delta = goal-tracked[i];
+      const decay = Math.exp(-(now-previous)/(i===4 ? 12 : 36));
+      tracked[i] = Math.abs(delta)<.001 ? goal : goal-delta*decay;
+    });
   }
   if(running) elapsed = (elapsed+now-previous)%Number($('time').max);
   previous = now;
