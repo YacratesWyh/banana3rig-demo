@@ -61,7 +61,9 @@ aside{border:0}
 <aside>
 <nav><button id="motionTab" class="active"><svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-sliders-horizontal"><line x1="21" x2="14" y1="4" y2="4"></line><line x1="10" x2="3" y1="4" y2="4"></line><line x1="21" x2="12" y1="12" y2="12"></line><line x1="8" x2="3" y1="12" y2="12"></line><line x1="21" x2="16" y1="20" y2="20"></line><line x1="12" x2="3" y1="20" y2="20"></line><line x1="14" x2="14" y1="2" y2="6"></line><line x1="8" x2="8" y1="10" y2="14"></line><line x1="16" x2="16" y1="18" y2="22"></line></svg> 动作</button>
 <button id="layerTab"><svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-layers"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z"></path><path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12"></path><path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17"></path></svg> 图层 · 22</button></nav>
-<div id="motion"><div class="tools"><button class="active">完整动作</button><button>仅刘海</button><button>手动</button></div></div>
+<div id="motion"><div class="tools"><button class="active">完整动作</button><button>仅刘海</button><button>手动</button></div>
+<div class="row"><button id="capture"><svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-video"><path d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5"></path><rect x="2" y="6" width="14" height="12" rx="2"></rect></svg> 开启面捕</button><small id="status" role="status"></small></div>
+<video id="camera" hidden muted playsinline></video></div>
 <div id="layers" hidden><button id="showAll"><svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-eye"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"></path><circle cx="12" cy="12" r="3"></circle></svg> 显示全部</button></div>
 </aside>
 </main>
@@ -74,6 +76,7 @@ const sliders = [];
 const hidden = new Set();
 let solo = -1;
 let mode = 0;
+let session = null;
 let running = true;
 let elapsed = 0;
 let scale = 1, dx = 0, dy = 0;
@@ -89,12 +92,13 @@ function pause(value) {
   $('play').title = running ? '暂停' : '播放';
 }
 function selectMode(index) {
+  if(session) stopCapture();
   mode = index;
   modes.forEach((button,i)=>button.classList.toggle('active',i===mode));
   $('time').max = mode===1 ? 1920 : 7680;
-  $('time').disabled = mode===2;
+  $('time').disabled = mode>=2;
   elapsed = 0;
-  pause(mode===2);
+  pause(mode>=2);
 }
 modes.forEach((button,i)=>button.onclick=()=>selectMode(i));
 for (const [group,...names] of controls) {
@@ -146,7 +150,7 @@ for (const id of ['motion','layer']) {
     $('layerTab').classList.toggle('active',id==='layer');
   };
 }
-$('play').onclick = ()=>mode===2 ? selectMode(0) : pause(running);
+$('play').onclick = ()=>mode>=2 ? selectMode(0) : pause(running);
 $('time').oninput = ()=>{pause(true);elapsed=Number($('time').value)};
 $('grid').onclick = ()=>$('stage').classList.toggle('grid');
 function view(zoom,x=dx,y=dy) {
@@ -201,7 +205,80 @@ function bend(part,vertical,offset) {
   ctx.drawImage(buffer,0,0,width+80,height+80,left-40,top-40,width+80,height+80);
 }
 const {sin,cos,PI} = Math;
+const camera = $('camera');
+const tracked = Array(11).fill(0);
+function stopCapture(message='') {
+  const active = session;
+  session = null;
+  active?.stream?.getTracks().forEach(track=>track.stop());
+  camera.srcObject = null;
+  active?.model?.close();
+  $('capture').innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-video"><path d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5"></path><rect x="2" y="6" width="14" height="12" rx="2"></rect></svg> 开启面捕';
+  $('capture').classList.remove('active');
+  $('status').textContent = message;
+}
+function facePose(result) {
+  const points = result.faceLandmarks[0];
+  const scores = Object.fromEntries((result.faceBlendshapes[0]?.categories || []).map(c=>[c.categoryName,c.score]));
+  const avg = name=>((scores[name+'Left']||0)+(scores[name+'Right']||0))/2;
+  const angle = points ? Math.atan2((points[33].y-points[263].y)*camera.videoHeight,
+    (points[263].x-points[33].x)*camera.videoWidth) : 0;
+  const target = [
+    angle*3,0,
+    (scores.eyeLookOutLeft-scores.eyeLookInLeft+scores.eyeLookInRight-scores.eyeLookOutRight)*1.6,
+    (avg('eyeLookDown')-avg('eyeLookUp'))*3,
+    Math.max(0,(avg('eyeBlink')-.12)*1.6),
+    scores.browInnerUp+avg('browOuterUp')-avg('browDown'),
+    Math.max(0,(scores.jawOpen-.025)*1.9)
+  ];
+  target.forEach((value,i)=>{
+    const goal = points ? Math.max(-1,Math.min(1,value||0)) : 0;
+    tracked[i] += (goal-tracked[i])*(i===4 ? .85 : .42);
+  });
+  $('status').textContent = points ? '跟踪中' : '等待人脸';
+}
+function endCapture(message) {
+  stopCapture(message);
+  selectMode(0);
+}
+$('capture').onclick = async()=>{
+  if(session) return endCapture();
+  selectMode(3);
+  tracked.fill(0);
+  const active = {};
+  session = active;
+  $('capture').innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-video-off"><path d="M10.66 6H14a2 2 0 0 1 2 2v2.5l5.248-3.062A.5.5 0 0 1 22 7.87v8.196"></path><path d="M16 16a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h2"></path><path d="m2 2 20 20"></path></svg> 关闭面捕';
+  $('capture').classList.add('active');
+  $('status').textContent = '等待摄像头授权';
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video:{facingMode:'user',width:640,height:480},audio:false
+    });
+    if(session!==active) return stream.getTracks().forEach(track=>track.stop());
+    active.stream = stream;
+    stream.getVideoTracks()[0].onended = ()=>{if(session===active) endCapture('摄像头已断开')};
+    camera.srcObject = stream;
+    await camera.play();
+    if(session!==active) return;
+    $('status').textContent = '加载面捕模型…';
+    const base = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.22-rc.20250304';
+    const vision = await import(base+'/vision_bundle.mjs');
+    const files = await vision.FilesetResolver.forVisionTasks(base+'/wasm');
+    if(session!==active) return;
+    const model = await vision.FaceLandmarker.createFromOptions(files,{
+      baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task'},
+      runningMode:'VIDEO',outputFaceBlendshapes:true,numFaces:1
+    });
+    if(session!==active) return model.close();
+    active.model = model;
+  } catch(error) {
+    if(session===active) endCapture(active.stream ? '模型加载失败，请重试' :
+      error.name==='NotAllowedError' ? '请允许摄像头权限' : '摄像头不可用');
+  }
+};
+window.addEventListener('pagehide',()=>{if(session) endCapture()});
 function pose() {
+  if(mode===3) return tracked;
   if(mode===2) return sliders.map(input=>input.value/100);
   const phase = elapsed*2*PI/1920;
   const slow = phase/4;
@@ -311,6 +388,14 @@ function render(values) {
 let previous = performance.now();
 let lastState = '';
 function tick(now) {
+  if(session?.model && camera.readyState>=2 && session.time!==camera.currentTime) {
+    session.time = camera.currentTime;
+    try {
+      facePose(session.model.detectForVideo(camera,now));
+    } catch {
+      endCapture('识别中断，请重试');
+    }
+  }
   if(running) elapsed = (elapsed+now-previous)%Number($('time').max);
   previous = now;
   const values = pose();
