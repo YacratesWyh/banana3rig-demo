@@ -5,9 +5,10 @@
 <script>
 if(location.protocol==='https:' && !location.pathname.endsWith('/mobile.html') &&
    matchMedia('(pointer:coarse), (max-width:740px)').matches){
-  location.replace('mobile.html?v=1');
+  location.replace('mobile.html?v=2');
 }
 </script>
+
 <title>Banana3Rig · 肖像预览</title>
 <style>
 *{box-sizing:border-box}
@@ -235,7 +236,7 @@ const images = $('images').children;
 async function loadPart(part,index){
   let image = images[index];
   for(let attempt=0;attempt<2;attempt++){
-    const deadline = performance.now()+4000;
+    const deadline = performance.now()+(attempt ? 15000 : 8000);
     while(!image.complete && performance.now()<deadline){
       await new Promise(resolve=>setTimeout(resolve,50));
     }
@@ -245,7 +246,9 @@ async function loadPart(part,index){
     }
     if(!attempt){
       const retry = new Image();
-      retry.src = image.src;
+      retry.onload = layerReady;
+      image.onload = null;
+      retry.src = image.src.startsWith('https:') ? image.src+'?retry=1' : image.src;
       image = retry;
     }
   }
